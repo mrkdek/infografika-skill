@@ -1,41 +1,55 @@
-#!/usr/bin/env python3
-"""Download six public design references into the Arena workspace.
-
-Only public reference files are requested; no photos, user input, credentials or
-workspace information are sent. Existing differing files are never overwritten.
-"""
+"""Download selected optional style references and validate their bytes."""
+import argparse
 from hashlib import sha256
+import json
 from pathlib import Path
-from urllib.request import Request, urlopen
-import sys
+from urllib.request import urlopen
+
 
 BASE = "https://raw.githubusercontent.com/mrkdek/infografika-skill/main/references/"
-DEST = Path('/home/user/infografika-skill/references')
-HASHES = {'image-2.png': '4883d4e498ded854119d4e9d152d0d2b70e7683f0d9551faa8bb975b85c79dd5', 'image-3.png': 'ca3afd607ad169ade4bf7979bcb42e8c62b9d5b84d7d2740e5f07b49b030705c', 'image-4.png': '0e3ea2cf664b8b2a4a52e507c399f3a154c00e7abd805a63508b31e48f555c0b', 'image-5.png': '935f7278393dda94a5992bd4baa7613dbc08537add0749c4e6c1b5eb7adc3715', 'image-6.png': '11468a69b39e8b9e889885238628edf4a5f755697b416ea8613f4714a57024bf', 'image-7.png': 'a6e6f496b5a670b2157aa7a17469676c9771850f30a46b43f38d480ecbe81089'}
-PNG = b'\x89PNG\r\n\x1a\n'
-MAX_BYTES = 10 * 1024 * 1024
+ROOT = Path(__file__).resolve().parents[1]
+MAX_BYTES = 16 * 1024 * 1024
+SIGNATURES = {".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff"}
+
+
+def valid(data, name, digest):
+    return (
+        len(data) <= MAX_BYTES
+        and data.startswith(SIGNATURES[Path(name).suffix])
+        and sha256(data).hexdigest() == digest
+    )
+
 
 def main():
-    DEST.mkdir(parents=True, exist_ok=True)
-    for name, expected in HASHES.items():
-        target = DEST / name
-        if target.exists():
-            if sha256(target.read_bytes()).hexdigest() != expected:
-                raise RuntimeError(f'Файл {target} отличается; он не перезаписан. Проверьте референс и обновите контрольные суммы.')
-            print(f'OK (уже есть): {target}')
-            continue
-        request = Request(BASE + name, headers={'User-Agent': 'Arena-reference-downloader/1.0'})
-        with urlopen(request, timeout=30) as response:
-            data = response.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES or not data.startswith(PNG) or sha256(data).hexdigest() != expected:
-            raise RuntimeError(f'{name}: файл не прошёл проверку PNG / SHA-256. Возможно, референс изменился; проверьте и обновите скрипт.')
-        target.write_bytes(data)
-        print(f'OK (загружен): {target}')
-    print('Готово: 6 референсов.')
+    hashes = json.loads((ROOT / "scripts" / "reference-sha256.json").read_text())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("names", nargs="*", help="Имена из каталога, например 2.jpg. Без имён — все.")
+    parser.add_argument("--dest", type=Path, default=ROOT / "references")
+    args = parser.parse_args()
+    names = list(dict.fromkeys(args.names or hashes))
+    for name in names:
+        if name not in hashes or Path(name).name != name or Path(name).suffix not in SIGNATURES:
+            parser.error(f"Неизвестный референс: {name}")
 
-if __name__ == '__main__':
-    try:
-        main()
-    except Exception as exc:
-        print(f'ОШИБКА: {exc}', file=sys.stderr)
-        sys.exit(1)
+    args.dest.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        target = args.dest / name
+        try:
+            if target.exists():
+                with target.open("rb") as current:
+                    if not valid(current.read(MAX_BYTES + 1), name, hashes[name]):
+                        parser.exit(1, f"{target}: отличается от оригинала и не перезаписан.\n")
+            else:
+                with urlopen(BASE + name, timeout=20) as response:
+                    data = response.read(MAX_BYTES + 1)
+                if not valid(data, name, hashes[name]):
+                    parser.exit(1, f"{name}: файл не прошёл проверку формата и SHA-256.\n")
+                with target.open("xb") as output:
+                    output.write(data)
+        except OSError as error:
+            parser.exit(1, f"{name}: {error}\n")
+        print(target)
+
+
+if __name__ == "__main__":
+    main()
